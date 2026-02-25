@@ -2,6 +2,7 @@ import {Plugin, EditorState} from "prosemirror-state"
 import {EditorView} from "prosemirror-view"
 import {dropPoint} from "prosemirror-transform"
 
+import {findClosestTopLevelBlock} from "./helpers/findClosestTopLevelBlock"
 interface DropCursorOptions {
   /// The color of the cursor. Defaults to `black`. Use `false` to apply no color and rely only on class.
   color?: string | false
@@ -42,6 +43,10 @@ class DropCursorView {
   element: HTMLElement | null = null
   timeout: number = -1
   handlers: {name: string, handler: (event: Event) => void}[]
+  isInlineDrop = false;
+  isRightSide = false; // Whether the cursor is on the right side of the block
+  inlineDropThreshold: number = 50; // pixels from edge to trigger inline drop
+  targetNode: HTMLElement | null = null;
 
   constructor(readonly editorView: EditorView, options: DropCursorOptions) {
     this.width = options.width ?? 1
@@ -66,9 +71,12 @@ class DropCursorView {
     }
   }
 
-  setCursor(pos: number | null) {
+  setCursor(pos: number | null, isInline: boolean = false, isRightSide: boolean = false) {
     if (pos == this.cursorPos) return
     this.cursorPos = pos
+    this.isInlineDrop = isInline
+    this.isRightSide = isRightSide
+
     if (pos == null) {
       this.element!.parentNode!.removeChild(this.element!)
       this.element = null
@@ -82,7 +90,31 @@ class DropCursorView {
     let isBlock = !$pos.parent.inlineContent, rect
     let editorDOM = this.editorView.dom, editorRect = editorDOM.getBoundingClientRect()
     let scaleX = editorRect.width / editorDOM.offsetWidth, scaleY = editorRect.height / editorDOM.offsetHeight
-    if (isBlock) {
+
+    if (this.isInlineDrop && isBlock) {
+      let coords = this.editorView.coordsAtPos(this.cursorPos!);
+      let halfWidth = (this.width / 2) * scaleX
+
+      // Get the block node's DOM element to use its full height
+      let nodeDOM = this.findBlockNodeAtPos(this.cursorPos!)
+      let closestBlockDOM = findClosestTopLevelBlock(nodeDOM!, this.editorView)
+      this.targetNode = closestBlockDOM
+      let top = coords.top
+      let bottom = coords.bottom
+      let cursorX = coords.left
+
+      if (closestBlockDOM) {
+        let nodeRect = closestBlockDOM.getBoundingClientRect()
+        top = nodeRect.top
+        bottom = nodeRect.bottom
+
+        // Position cursor on the right edge if isRightSide is true
+        cursorX = this.isRightSide ? nodeRect.right : nodeRect.left;
+      }
+
+      rect = {left: cursorX - halfWidth, right: cursorX + halfWidth, top, bottom}
+      isBlock = false // Treat as inline for rendering purposes
+    } else if (isBlock) {
       let before = $pos.nodeBefore, after = $pos.nodeAfter
       if (before || after) {
         let node = this.editorView.nodeDOM(this.cursorPos! - (before ?  before.nodeSize : 0))
@@ -127,6 +159,9 @@ class DropCursorView {
     this.element.style.top = (rect.top - parentTop) / scaleY + "px"
     this.element.style.width = (rect.right - rect.left) / scaleX + "px"
     this.element.style.height = (rect.bottom - rect.top) / scaleY + "px"
+
+    // Store the drop target information in the editor state meta
+    this.editorView.dispatch(this.editorView.state.tr.setMeta("dropTarget", { pos: this.cursorPos, isInline: this.isInlineDrop, side: this.isRightSide ? "right" : "left" }))
   }
 
   scheduleRemoval(timeout: number) {
@@ -150,9 +185,54 @@ class DropCursorView {
         let point = dropPoint(this.editorView.state.doc, target, this.editorView.dragging.slice)
         if (point != null) target = point
       }
+
+      // Check if we should show inline cursor for block nodes
+      const $pos = this.editorView.state.doc.resolve(target);
+      const isBlockContext = !$pos.parent.inlineContent;
+
+      if (isBlockContext) {
+        // Check if cursor is near the edge of a block node
+        const nodeDOM = this.findBlockNodeAtPos(target);
+        if (nodeDOM) {
+          const nodeRect = nodeDOM.getBoundingClientRect();
+          const distanceFromLeft = event.clientX - nodeRect.left;
+          const distanceFromRight = nodeRect.right - event.clientX;
+
+          // Check if the target node is empty
+          const $targetPos = this.editorView.state.doc.resolve(target);
+          const targetNode = $targetPos.nodeBefore || $targetPos.nodeAfter;
+          const isNodeEmpty = targetNode && targetNode.isTextblock && targetNode.content.size === 0;
+
+          const draggingNode = this.editorView.dragging?.slice?.content?.firstChild;
+          const sameDraggingNode = draggingNode && targetNode && draggingNode === targetNode;
+
+          // If near the left or right edge, treat as inline drop (unless node is empty)
+          if (!isNodeEmpty && !sameDraggingNode && (distanceFromLeft < this.inlineDropThreshold || distanceFromRight < this.inlineDropThreshold)) {
+            // Determine if we're on the right side
+            const isRightSide = distanceFromRight < distanceFromLeft;
+            this.setCursor(target, true, isRightSide);
+            this.scheduleRemoval(5000);
+            return;
+          }
+        }
+      }
+
       this.setCursor(target)
       this.scheduleRemoval(5000)
     }
+  }
+
+  findBlockNodeAtPos(pos: number): HTMLElement | null {
+    const $pos = this.editorView.state.doc.resolve(pos);
+
+    const node = $pos.nodeBefore || $pos.nodeAfter;
+    if (!node) {
+      return null;
+    }
+
+    const nodePos = pos - (node === $pos.nodeBefore ? node.nodeSize : 0);
+    const dom = this.editorView.nodeDOM(nodePos);
+    return dom instanceof HTMLElement ? dom : null;
   }
 
   dragend() {
